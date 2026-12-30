@@ -1,0 +1,26 @@
+{
+  "name": "python-tools",
+  "version": "1.0.1",
+  "description": "LM Studio plugin for trusted local Python tools",
+  "main": "index.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "manual:tools": "tsx scripts/manualToolCoverage.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "soumyajit7038",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "dependencies": {
+    "@lmstudio/sdk": "^1.5.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.1",
+    "tsx": "^4.22.3",
+    "typescript": "^6.0.3"
+  }
+}

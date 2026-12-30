@@ -1,16 +1,24 @@
 {
   "name": "python-tools",
-  "version": "1.0.1",
-  "description": "LM Studio plugin for trusted local Python tools",
+  "version": "2.0.0",
+  "description": "LM Studio plugin for bounded, AST-policy-gated local Python execution, async jobs, and workspace-safe file tooling.",
   "main": "index.js",
   "scripts": {
-    "build": "tsc",
-    "dev": "tsx src/index.ts",
-    "manual:tools": "tsx scripts/manualToolCoverage.ts",
+    "dev": "lms dev",
     "typecheck": "tsc --noEmit",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "tsc --noEmit && tsc -p tsconfig.test.json",
+    "test": "tsc -p tsconfig.test.json && node --test tests/unit.test.mjs tests/ast-security.test.mjs tests/integration.test.mjs tests/phase15-security.test.mjs",
+    "push": "lms push"
   },
-  "keywords": [],
+  "keywords": [
+    "lm-studio",
+    "lmstudio",
+    "python",
+    "python-tools",
+    "lmstudio-plugin",
+    "lm-studio-plugin",
+    "local-ai-agent"
+  ],
   "author": "soumyajit7038",
   "license": "Apache-2.0",
   "type": "commonjs",

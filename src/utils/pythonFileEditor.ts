@@ -1,445 +1,360 @@
-import { lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import path from "node:path";
+import { randomBytes } from "crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "fs/promises";
+import { basename, dirname, join } from "path";
+import { runQuickProbe } from "../runtime/execRunner";
+import { isPythonSyntaxFile } from "../security/safePaths";
 
-import {
-  ensureCanonicalPathInsideWorkspace,
-  ensurePythonFile,
-  MAX_EDIT_REPLACEMENTS,
-  MAX_FILE_READ_BYTES,
-  MAX_FILE_WRITE_BYTES,
-} from "./safePaths";
-
-export interface SavePythonFileRequest {
-  filePath: string;
-  content: string;
-  overwrite: boolean;
-  createDirectories: boolean;
+export interface SyntaxCheckResult {
+  ok: boolean;
+  error?: string;
 }
 
-export interface SavePythonFileResult {
-  saved: true;
-  filePath: string;
-  bytesWritten: number;
-  overwritten: boolean;
-}
-
-export interface ReadPythonFileRequest {
-  filePath: string;
-  startLine?: number;
-  endLine?: number;
-  includeLineNumbers: boolean;
-}
-
-export interface ReadPythonFileResult {
-  filePath: string;
-  startLine: number;
-  endLine: number;
-  totalLines: number;
-  content: string;
-}
-
-export interface EditPythonFileRequest {
-  filePath: string;
-  find: string;
-  replace: string;
-  replaceAll: boolean;
-  backup: boolean;
-}
-
-export interface EditPythonFileResult {
-  changed: boolean;
-  filePath: string;
-  backupPath?: string;
-  replacements: number;
-  message: string;
-}
-
-export type LineEditOperation = "replace" | "insert_before" | "insert_after" | "delete";
-
-export interface EditPythonFileByLineRequest {
-  filePath: string;
-  operation: LineEditOperation;
-  startLine: number;
-  endLine?: number;
-  content?: string;
-  backup: boolean;
-}
-
-export interface EditPythonFileByLineResult {
-  changed: boolean;
-  filePath: string;
-  backupPath?: string;
-  operation: LineEditOperation;
-  startLine: number;
-  endLine: number;
-  totalLinesBefore: number;
-  totalLinesAfter: number;
-  message: string;
-}
-
-export async function savePythonFile(request: SavePythonFileRequest): Promise<SavePythonFileResult> {
-  if (request.content.length > MAX_FILE_WRITE_BYTES) {
-    throw new Error(`content must be ${MAX_FILE_WRITE_BYTES} characters or fewer.`);
+export async function validatePythonSyntaxFile(
+  interpreter: string,
+  filePath: string,
+): Promise<SyntaxCheckResult> {
+  const res = await runQuickProbe(
+    interpreter,
+    [
+      "-I",
+      "-S",
+      "-c",
+      "import ast, sys; src = open(sys.argv[1], 'r', encoding='utf-8').read(); ast.parse(src, filename=sys.argv[1])",
+      filePath,
+    ],
+    5000,
+  );
+  if (res.exitCode === 0) {
+    return { ok: true };
   }
-
-  const resolvedFilePath = await ensurePythonFile(request.filePath, { mustExist: false });
-  const parentDirectory = path.dirname(resolvedFilePath);
-  const parentDirectoryStats = await stat(parentDirectory).catch(() => null);
-
-  if (parentDirectoryStats === null) {
-    if (!request.createDirectories) {
-      throw new Error("Parent directory does not exist. Set createDirectories=true to create it.");
-    }
-
-    await mkdir(parentDirectory, { recursive: true });
-    await ensureCanonicalPathInsideWorkspace(parentDirectory, "parent directory");
-  } else if (!parentDirectoryStats.isDirectory()) {
-    throw new Error(`Parent path is not a directory: ${parentDirectory}`);
-  } else {
-    const parentLstat = await lstat(parentDirectory).catch(() => null);
-    if (parentLstat?.isSymbolicLink()) {
-      throw new Error("Symbolic links are not allowed for parent directory.");
-    }
-    await ensureCanonicalPathInsideWorkspace(parentDirectory, "parent directory");
-  }
-
-  const existingFileStats = await stat(resolvedFilePath).catch(() => null);
-  if (existingFileStats !== null && !existingFileStats.isFile()) {
-    throw new Error(`filePath is not a file: ${resolvedFilePath}`);
-  }
-
-  if (existingFileStats !== null) {
-    const existingFileLstat = await lstat(resolvedFilePath).catch(() => null);
-    if (existingFileLstat?.isSymbolicLink()) {
-      throw new Error("Symbolic links are not allowed for filePath.");
-    }
-  }
-
-  if (existingFileStats !== null && !request.overwrite) {
-    throw new Error("File already exists. Set overwrite=true to replace it.");
-  }
-
-  await writeFile(resolvedFilePath, request.content, "utf8");
-
   return {
-    saved: true,
-    filePath: resolvedFilePath,
-    bytesWritten: Buffer.byteLength(request.content, "utf8"),
-    overwritten: existingFileStats !== null,
+    ok: false,
+    error: (res.stderr || res.stdout || res.error || "Python syntax validation failed.").trim(),
   };
 }
 
-export async function readPythonFile(request: ReadPythonFileRequest): Promise<ReadPythonFileResult> {
-  const resolvedFilePath = await ensurePythonFile(request.filePath);
-  const fileStats = await stat(resolvedFilePath);
-  const isLineRangeRequest = request.startLine !== undefined || request.endLine !== undefined;
+/**
+ * Generates a concise unified-style diff showing changed hunks with 2 lines of context.
+ */
+export function buildUnifiedDiff(
+  fileName: string,
+  oldText: string,
+  newText: string,
+  maxLines = 80,
+): string {
+  const oldLines = oldText.split(/\r?\n/);
+  const newLines = newText.split(/\r?\n/);
 
-  if (!isLineRangeRequest && fileStats.size > MAX_FILE_READ_BYTES) {
-    throw new Error(`File is too large to read at once (${fileStats.size} bytes). Provide startLine/endLine to read a range.`);
+  let start = 0;
+  while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) {
+    start++;
+  }
+  if (start === oldLines.length && start === newLines.length) {
+    return "(no changes)";
   }
 
-  const rawContent = await readFile(resolvedFilePath, "utf8");
-  const lines = toLines(rawContent);
-  const totalLines = lines.length;
+  let oldEnd = oldLines.length - 1;
+  let newEnd = newLines.length - 1;
+  while (oldEnd >= start && newEnd >= start && oldLines[oldEnd] === newLines[newEnd]) {
+    oldEnd--;
+    newEnd--;
+  }
 
-  const { startLine, endLine } = resolveLineRange(request.startLine, request.endLine, totalLines);
-  const lineSlice = totalLines === 0 || startLine === 0
-    ? []
-    : lines.slice(startLine - 1, endLine);
+  const ctx = 2;
+  const hunkOldStart = Math.max(0, start - ctx);
+  const hunkOldEnd = Math.min(oldLines.length - 1, oldEnd + ctx);
+  const hunkNewStart = Math.max(0, start - ctx);
+  const hunkNewEnd = Math.min(newLines.length - 1, newEnd + ctx);
 
-  const renderedContent = request.includeLineNumbers
-    ? lineSlice.map((line, index) => `${startLine + index}: ${line}`).join("\n")
-    : lineSlice.join("\n");
+  const oldCount = hunkOldEnd - hunkOldStart + 1;
+  const newCount = hunkNewEnd - hunkNewStart + 1;
 
-  return {
-    filePath: resolvedFilePath,
-    startLine,
-    endLine,
-    totalLines,
-    content: trimOutputIfNeeded(renderedContent, MAX_FILE_READ_BYTES),
-  };
+  const lines: string[] = [
+    `--- a/${fileName}`,
+    `+++ b/${fileName}`,
+    `@@ -${hunkOldStart + 1},${oldCount} +${hunkNewStart + 1},${newCount} @@`,
+  ];
+
+  for (let i = hunkOldStart; i < start; i++) lines.push(` ${oldLines[i]}`);
+  for (let i = start; i <= oldEnd; i++) lines.push(`-${oldLines[i]}`);
+  for (let i = start; i <= newEnd; i++) lines.push(`+${newLines[i]}`);
+  for (let i = oldEnd + 1; i <= hunkOldEnd; i++) lines.push(` ${oldLines[i]}`);
+
+  if (lines.length > maxLines) {
+    return `${lines.slice(0, maxLines).join("\n")}\n... (${lines.length - maxLines} more diff lines truncated)`;
+  }
+  return lines.join("\n");
 }
 
-export async function editPythonFile(request: EditPythonFileRequest): Promise<EditPythonFileResult> {
-  if (request.find.length === 0) {
-    throw new Error("find must not be empty.");
-  }
+export interface AtomicWriteResult {
+  ok: boolean;
+  filePath: string;
+  bytesWritten?: number;
+  syntaxChecked: boolean;
+  rolledBack: boolean;
+  error?: string;
+}
 
-  const resolvedFilePath = await ensurePythonFile(request.filePath);
-  const originalContent = await readFile(resolvedFilePath, "utf8");
-  enforceEditableFileSize(originalContent);
+/**
+ * Atomically writes `content` to `filePath`:
+ * 1. Creates temp file in the SAME directory as `filePath` (never %TEMP%).
+ * 2. If `validateSyntax` is true AND target is `.py`/`.pyi`, validates syntax before rename.
+ * 3. Renames temp file over target atomically; cleans up temp file in `finally`.
+ */
+export async function atomicWriteFile(
+  filePath: string,
+  content: string,
+  options: {
+    interpreter?: string;
+    validateSyntax?: boolean;
+  } = {},
+): Promise<AtomicWriteResult> {
+  const dir = dirname(filePath);
+  const shouldCheck = Boolean(options.validateSyntax && options.interpreter && isPythonSyntaxFile(filePath));
+  const tmpName = `.${basename(filePath)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  const tmpPath = join(dir, tmpName);
+  let renamed = false;
 
-  const firstMatchIndex = originalContent.indexOf(request.find);
-  if (firstMatchIndex === -1) {
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(tmpPath, content, "utf8");
+
+    if (shouldCheck && options.interpreter) {
+      const check = await validatePythonSyntaxFile(options.interpreter, tmpPath);
+      if (!check.ok) {
+        return {
+          ok: false,
+          filePath,
+          syntaxChecked: true,
+          rolledBack: true,
+          error: `Syntax check failed; original file untouched. ${check.error}`,
+        };
+      }
+    }
+
+    await rename(tmpPath, filePath);
+    renamed = true;
     return {
-      changed: false,
-      filePath: resolvedFilePath,
-      replacements: 0,
-      message: "No matching text was found.",
+      ok: true,
+      filePath,
+      bytesWritten: Buffer.byteLength(content, "utf8"),
+      syntaxChecked: shouldCheck,
+      rolledBack: false,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      filePath,
+      syntaxChecked: shouldCheck,
+      rolledBack: true,
+      error: (err as Error).message,
+    };
+  } finally {
+    if (!renamed) {
+      try {
+        await unlink(tmpPath);
+      } catch {
+        // Temp file may not have been created or already removed.
+      }
+    }
+  }
+}
+
+export interface EditResult {
+  ok: boolean;
+  filePath: string;
+  mode: "replace" | "lines";
+  replacements?: number;
+  diff?: string;
+  syntaxChecked: boolean;
+  rolledBack: boolean;
+  error?: string;
+}
+
+export async function editFileByReplace(
+  filePath: string,
+  find: string,
+  replace: string,
+  options: {
+    replaceAll?: boolean;
+    interpreter?: string;
+    validateSyntax?: boolean;
+  } = {},
+): Promise<EditResult> {
+  if (!find) {
+    return {
+      ok: false,
+      filePath,
+      mode: "replace",
+      syntaxChecked: false,
+      rolledBack: false,
+      error: "'find' text cannot be empty.",
     };
   }
 
-  let replacements = 1;
-  let updatedContent = originalContent;
-
-  if (request.replaceAll) {
-    replacements = countOccurrences(originalContent, request.find, MAX_EDIT_REPLACEMENTS + 1);
-    if (replacements > MAX_EDIT_REPLACEMENTS) {
-      throw new Error(`replaceAll would perform more than ${MAX_EDIT_REPLACEMENTS} replacements.`);
-    }
-
-    updatedContent = originalContent.split(request.find).join(request.replace);
-  } else {
-    updatedContent = `${originalContent.slice(0, firstMatchIndex)}${request.replace}${originalContent.slice(firstMatchIndex + request.find.length)}`;
-  }
-
-  if (updatedContent === originalContent) {
+  let original: string;
+  try {
+    original = await readFile(filePath, "utf8");
+  } catch (err) {
     return {
-      changed: false,
-      filePath: resolvedFilePath,
-      replacements: 0,
-      message: "Edit produced no changes.",
+      ok: false,
+      filePath,
+      mode: "replace",
+      syntaxChecked: false,
+      rolledBack: false,
+      error: `Failed to read "${filePath}": ${(err as Error).message}`,
     };
   }
 
-  const backupPath = request.backup ? await writeBackupFile(resolvedFilePath, originalContent) : undefined;
-  await writeFile(resolvedFilePath, updatedContent, "utf8");
-
-  return {
-    changed: true,
-    filePath: resolvedFilePath,
-    ...(backupPath !== undefined ? { backupPath } : {}),
-    replacements,
-    message: replacements === 1 ? "Replaced one occurrence." : `Replaced ${replacements} occurrences.`,
-  };
-}
-
-export async function editPythonFileByLine(
-  request: EditPythonFileByLineRequest,
-): Promise<EditPythonFileByLineResult> {
-  const resolvedFilePath = await ensurePythonFile(request.filePath);
-  const originalContent = await readFile(resolvedFilePath, "utf8");
-  enforceEditableFileSize(originalContent);
-
-  const lineSeparator = originalContent.includes("\r\n") ? "\r\n" : "\n";
-  const hadFinalNewline = originalContent.endsWith("\n");
-  const originalLines = toLines(originalContent);
-  const totalLinesBefore = originalLines.length;
-
-  const resolvedEndLine = request.endLine ?? request.startLine;
-  validateLineEditRequest(request, totalLinesBefore, resolvedEndLine);
-
-  const updatedLines = [...originalLines];
-  const replacementLines = request.content === undefined ? [] : toLines(request.content);
-
-  switch (request.operation) {
-    case "replace": {
-      updatedLines.splice(request.startLine - 1, resolvedEndLine - request.startLine + 1, ...replacementLines);
-      break;
-    }
-    case "insert_before": {
-      const insertionIndex = Math.min(request.startLine - 1, updatedLines.length);
-      updatedLines.splice(insertionIndex, 0, ...replacementLines);
-      break;
-    }
-    case "insert_after": {
-      const insertionIndex = updatedLines.length === 0 ? 0 : Math.min(request.startLine, updatedLines.length);
-      updatedLines.splice(insertionIndex, 0, ...replacementLines);
-      break;
-    }
-    case "delete": {
-      updatedLines.splice(request.startLine - 1, resolvedEndLine - request.startLine + 1);
-      break;
-    }
-  }
-
-  let updatedContent = updatedLines.join(lineSeparator);
-  if (hadFinalNewline && updatedLines.length > 0) {
-    updatedContent += lineSeparator;
-  }
-
-  if (hadFinalNewline && updatedLines.length === 0) {
-    updatedContent = "";
-  }
-
-  if (updatedContent === originalContent) {
-    return {
-      changed: false,
-      filePath: resolvedFilePath,
-      operation: request.operation,
-      startLine: request.startLine,
-      endLine: resolvedEndLine,
-      totalLinesBefore,
-      totalLinesAfter: updatedLines.length,
-      message: "Edit produced no changes.",
-    };
-  }
-
-  const backupPath = request.backup ? await writeBackupFile(resolvedFilePath, originalContent) : undefined;
-  await writeFile(resolvedFilePath, updatedContent, "utf8");
-
-  return {
-    changed: true,
-    filePath: resolvedFilePath,
-    ...(backupPath !== undefined ? { backupPath } : {}),
-    operation: request.operation,
-    startLine: request.startLine,
-    endLine: resolvedEndLine,
-    totalLinesBefore,
-    totalLinesAfter: updatedLines.length,
-    message: `Applied ${request.operation} edit.`,
-  };
-}
-
-function resolveLineRange(startLine: number | undefined, endLine: number | undefined, totalLines: number): {
-  startLine: number;
-  endLine: number;
-} {
-  if (startLine === undefined && endLine === undefined) {
-    if (totalLines === 0) {
-      return { startLine: 0, endLine: 0 };
-    }
-
-    return { startLine: 1, endLine: totalLines };
-  }
-
-  const resolvedStartLine = startLine ?? 1;
-  const resolvedEndLine = endLine ?? totalLines;
-
-  if (!Number.isInteger(resolvedStartLine) || resolvedStartLine < 1) {
-    throw new Error("startLine must be an integer greater than or equal to 1.");
-  }
-
-  if (!Number.isInteger(resolvedEndLine) || resolvedEndLine < resolvedStartLine) {
-    throw new Error("endLine must be an integer greater than or equal to startLine.");
-  }
-
-  if (totalLines === 0) {
-    throw new Error("File is empty.");
-  }
-
-  if (resolvedStartLine > totalLines || resolvedEndLine > totalLines) {
-    throw new Error(`Requested range is outside file bounds (1-${totalLines}).`);
-  }
-
-  return { startLine: resolvedStartLine, endLine: resolvedEndLine };
-}
-
-function toLines(content: string): string[] {
-  const normalizedContent = content.replace(/\r\n/g, "\n");
-  if (normalizedContent.length === 0) {
-    return [];
-  }
-
-  const lines = normalizedContent.split("\n");
-  if (normalizedContent.endsWith("\n")) {
-    lines.pop();
-  }
-
-  return lines;
-}
-
-function trimOutputIfNeeded(content: string, maxBytes: number): string {
-  const contentBytes = Buffer.byteLength(content, "utf8");
-  if (contentBytes <= maxBytes) {
-    return content;
-  }
-
-  const maximumCharacters = Math.max(1, Math.floor(maxBytes * 0.8));
-  return `${content.slice(0, maximumCharacters)}\n... [truncated output]`;
-}
-
-function enforceEditableFileSize(content: string): void {
-  const contentBytes = Buffer.byteLength(content, "utf8");
-  if (contentBytes > MAX_FILE_WRITE_BYTES) {
-    throw new Error(`File is too large to edit (${contentBytes} bytes). Maximum supported size is ${MAX_FILE_WRITE_BYTES} bytes.`);
-  }
-}
-
-async function writeBackupFile(filePath: string, content: string): Promise<string> {
-  const backupPath = `${filePath}.bak`;
-  await writeFile(backupPath, content, "utf8");
-  return backupPath;
-}
-
-function countOccurrences(value: string, target: string, maxNeeded: number): number {
+  let updated: string;
   let count = 0;
-  let searchFrom = 0;
-
-  while (searchFrom <= value.length) {
-    const index = value.indexOf(target, searchFrom);
-    if (index === -1) {
-      break;
+  if (options.replaceAll) {
+    const parts = original.split(find);
+    count = parts.length - 1;
+    updated = parts.join(replace);
+  } else {
+    const idx = original.indexOf(find);
+    if (idx >= 0) {
+      count = 1;
+      updated = original.slice(0, idx) + replace + original.slice(idx + find.length);
+    } else {
+      updated = original;
     }
-
-    count += 1;
-    if (count >= maxNeeded) {
-      return count;
-    }
-
-    searchFrom = index + target.length;
   }
 
-  return count;
+  if (count === 0) {
+    return {
+      ok: false,
+      filePath,
+      mode: "replace",
+      replacements: 0,
+      syntaxChecked: false,
+      rolledBack: false,
+      error: "Target text not found in file.",
+    };
+  }
+
+  const writeRes = await atomicWriteFile(filePath, updated, {
+    interpreter: options.interpreter,
+    validateSyntax: options.validateSyntax ?? true,
+  });
+
+  if (!writeRes.ok) {
+    return {
+      ok: false,
+      filePath,
+      mode: "replace",
+      replacements: count,
+      syntaxChecked: writeRes.syntaxChecked,
+      rolledBack: writeRes.rolledBack,
+      error: writeRes.error,
+    };
+  }
+
+  return {
+    ok: true,
+    filePath,
+    mode: "replace",
+    replacements: count,
+    diff: buildUnifiedDiff(basename(filePath), original, updated),
+    syntaxChecked: writeRes.syntaxChecked,
+    rolledBack: false,
+  };
 }
 
-function validateLineEditRequest(
-  request: EditPythonFileByLineRequest,
-  totalLinesBefore: number,
-  resolvedEndLine: number,
-): void {
-  if (!Number.isInteger(request.startLine) || request.startLine < 1) {
-    throw new Error("startLine must be an integer greater than or equal to 1.");
+export async function editFileByLines(
+  filePath: string,
+  operation: "replace" | "insert" | "delete",
+  startLine: number,
+  endLine: number | undefined,
+  newText: string | undefined,
+  options: {
+    interpreter?: string;
+    validateSyntax?: boolean;
+  } = {},
+): Promise<EditResult> {
+  let original: string;
+  try {
+    original = await readFile(filePath, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      filePath,
+      mode: "lines",
+      syntaxChecked: false,
+      rolledBack: false,
+      error: `Failed to read "${filePath}": ${(err as Error).message}`,
+    };
   }
 
-  if (!Number.isInteger(resolvedEndLine) || resolvedEndLine < request.startLine) {
-    throw new Error("endLine must be an integer greater than or equal to startLine.");
+  const eol = original.includes("\r\n") ? "\r\n" : "\n";
+  const lines = original.split(/\r?\n/);
+  const effectiveEnd = endLine ?? startLine;
+
+  if (startLine < 1 || startLine > lines.length + 1) {
+    return {
+      ok: false,
+      filePath,
+      mode: "lines",
+      syntaxChecked: false,
+      rolledBack: false,
+      error: `startLine ${startLine} out of range (1..${lines.length + 1}).`,
+    };
   }
 
-  switch (request.operation) {
-    case "replace":
-    case "insert_before":
-    case "insert_after": {
-      if (request.content === undefined) {
-        throw new Error(`content is required for ${request.operation}.`);
-      }
-
-      if (Buffer.byteLength(request.content, "utf8") > MAX_FILE_WRITE_BYTES) {
-        throw new Error(`content must be ${MAX_FILE_WRITE_BYTES} bytes or fewer.`);
-      }
-
-      break;
+  const insertLines = newText !== undefined ? newText.split(/\r?\n/) : [];
+  if (operation === "insert") {
+    lines.splice(startLine - 1, 0, ...insertLines);
+  } else if (operation === "delete") {
+    if (effectiveEnd < startLine || effectiveEnd > lines.length) {
+      return {
+        ok: false,
+        filePath,
+        mode: "lines",
+        syntaxChecked: false,
+        rolledBack: false,
+        error: `Line range ${startLine}..${effectiveEnd} out of bounds (1..${lines.length}).`,
+      };
     }
-    case "delete":
-      break;
+    lines.splice(startLine - 1, effectiveEnd - startLine + 1);
+  } else {
+    // replace
+    if (effectiveEnd < startLine || effectiveEnd > lines.length) {
+      return {
+        ok: false,
+        filePath,
+        mode: "lines",
+        syntaxChecked: false,
+        rolledBack: false,
+        error: `Line range ${startLine}..${effectiveEnd} out of bounds (1..${lines.length}).`,
+      };
+    }
+    lines.splice(startLine - 1, effectiveEnd - startLine + 1, ...insertLines);
   }
 
-  if (request.operation === "replace" || request.operation === "delete") {
-    if (totalLinesBefore === 0) {
-      throw new Error("File is empty.");
-    }
+  const updated = lines.join(eol);
+  const writeRes = await atomicWriteFile(filePath, updated, {
+    interpreter: options.interpreter,
+    validateSyntax: options.validateSyntax ?? true,
+  });
 
-    if (request.startLine > totalLinesBefore || resolvedEndLine > totalLinesBefore) {
-      throw new Error(`Line range is outside file bounds (1-${totalLinesBefore}).`);
-    }
+  if (!writeRes.ok) {
+    return {
+      ok: false,
+      filePath,
+      mode: "lines",
+      syntaxChecked: writeRes.syntaxChecked,
+      rolledBack: writeRes.rolledBack,
+      error: writeRes.error,
+    };
   }
 
-  if (request.operation === "insert_before") {
-    if (request.startLine > totalLinesBefore + 1) {
-      throw new Error(`startLine is outside insertable range (1-${totalLinesBefore + 1}).`);
-    }
-  }
-
-  if (request.operation === "insert_after") {
-    if (totalLinesBefore === 0) {
-      if (request.startLine !== 1) {
-        throw new Error("startLine must be 1 when inserting into an empty file.");
-      }
-      return;
-    }
-
-    if (request.startLine > totalLinesBefore) {
-      throw new Error(`startLine is outside insertable range (1-${totalLinesBefore}).`);
-    }
-  }
+  return {
+    ok: true,
+    filePath,
+    mode: "lines",
+    diff: buildUnifiedDiff(basename(filePath), original, updated),
+    syntaxChecked: writeRes.syntaxChecked,
+    rolledBack: false,
+  };
 }

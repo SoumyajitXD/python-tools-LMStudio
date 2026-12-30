@@ -1,11 +1,15 @@
 node_modules/
 .lmstudio/
 dist/
+dist-test/
 build/
 coverage/
 
 .venv/
 .python-tools-config.json
+.python-tools-audit.jsonl
+.python-tools-audit.jsonl.1
+.python-tools-outputs/
 
 *.log
 

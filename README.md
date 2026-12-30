@@ -1,93 +1,47 @@
-# python-tools
+# python-tools (v2.0.0)
 
-`python-tools` gives LM Studio local models tools for trusted local Python work. It is for users who want a model to run Python code, manage Python files, check syntax, use selected Python interpreters, and install packages on their own machine.
+LM Studio plugin providing a lean, 10-tool local Python runtime with real Python AST policy gating, bounded execution, async background jobs, spill-to-disk output pagination, canonical symlink-safe workspace containment, atomic file editing, and virtual environment isolation.
 
-## Security Notice
+> **Security Notice (Truthful Boundary):**  
+> Python AST inspection provides static **guardrails**, NOT an OS sandbox. Transitive local imports, C-extensions, and dynamic runtime state execute outside single-file AST visibility. When `executionMode = "supervised"`, risky operations return a structured `approval_required` response without executing because `@lmstudio/sdk 1.5.0` does not expose mid-tool-call interactive approval prompts.
 
-This plugin executes Python code on the local machine. It is trusted local execution, not a sandbox.
+## Breaking Changes in v2.0.0
+- Consolidated the legacy 15-tool surface into **10 compact tools** (no legacy aliases).
+- Removed `list_tools`, `run_python_interactive`, `run_python_file_interactive`, and `src/utils/pythonInteractiveRunner.ts`.
+- `python_check` now defaults `runSmokeTest` to `false` and gates explicit smoke tests through the AST policy engine.
+- `python_env` blocks global system Python package mutation by default (`allowGlobalPipMutation: false`) and enforces strict PEP 508 validation outside confirmed `turbo` mode.
 
-Python code can read and write files and run operations according to the user's operating system permissions. `pip install` and `pip uninstall` can execute package-maintainer code. Only run code and install packages you trust.
+## Tools (10)
+1. `python_exec` — Run inline `code` OR workspace `filePath` (`args`, `cwd`, `timeoutSeconds`, `background`, `yieldMs`, `stdin`).
+2. `python_job` — Manage background jobs (`list`, `status`, `write_stdin`, `kill`).
+3. `python_read_output` — Paginate or regex-grep spilled/job stdout & stderr by `runId` or `jobId`.
+4. `python_read_file` — Workspace-confined, symlink-safe file read with optional line range and line numbers.
+5. `python_save_file` — Atomic write/create (same-directory temp + rename) with optional `.py`/`.pyi` syntax validation.
+6. `python_edit_file` — Unified atomic editor (`mode: "replace"` or `mode: "lines"`) with `.py`/`.pyi` syntax rollback and concise unified diff output.
+7. `python_list_dir` — Workspace-confined directory listing rejecting symlink/junction escapes via canonical `realpath`.
+8. `python_check` — Static analysis (`py_compile`, `ruff` if present, AST inspection) or `mode: "test"` (`pytest`/`unittest` summary).
+9. `python_env` — `status`, `list_interpreters`, `switch`, `create_venv`, `install_packages`, `uninstall_packages`, `list_packages`.
+10. `python_diagnostics` — Active config, policy mode, workspace roots, active Python/`.venv`, AST self-check, and optional dry-run `inspectCode`.
 
-## Requirements
+## Policy Modes
+- `disabled` — Blocks **all** tools except `python_diagnostics`.
+- `read-only` — Strict AST allowlist; blocks file writes/edits, `create_venv`, `install_packages`/`uninstall_packages`, `python_check(mode="test")`, `python_job(action="write_stdin")`, and mutating AST operations.
+- `default` — Workspace-safe dev mode; allows compute and basic writes while blocking process exec, dynamic exec, native FFI, fs deletes, network imports, and catastrophic patterns. `python_check(mode="test")` AST-scans discovered test files before running `pytest`/`unittest`.
+- `supervised` — Returns structured `approval_required` responses listing exact AST findings for risky operations (and before running `python_check(mode="test")`) without executing.
+- `turbo` — Requires double opt-in (`executionMode: "turbo"` **and** `confirmUnsafeTurboMode: true`); otherwise silently downgraded to `default`. Catastrophic tripwires remain active unless `disableCatastrophicTripwires: true`.
 
-- LM Studio with plugin support.
-- A local Python installation.
-- Windows is best supported for visible terminal windows.
-- Other platforms may have limited interactive-window support.
+## Operational Safeguards
+- **Workspace Fail-Closed:** If neither LM Studio's working directory nor `workspaceRoots` is configured, all workspace/execution tools fail closed instead of falling back to the plugin installation directory. `python_diagnostics` remains available to report the missing root.
+- **Protected Internal Paths:** `python_save_file` and `python_edit_file` refuse to modify `.git/**`, `.python-tools-audit.jsonl` (and `.1` / configured `auditLogPath`), or `.python-tools-outputs/**` (and configured `outputStoreDirectory`).
+- **Interpreter Switching:** `python_env(action="switch")` is **session-scoped** (in-memory only; resets on plugin reload) and is refused when Global `pythonPathMode` is set to `"manual"` with a `manualPythonPath`.
+- **Concurrent Background Jobs Cap:** `python_exec(background=true)` enforces a hard limit of 4 concurrent running jobs to protect memory-constrained hosts.
 
-## Installation
+## Development & Offline Verification
+```bash
+npm run typecheck
+npm run build
+npm test
+```
 
-Install `python-tools` from LM Studio Hub. Use the Run in LM Studio or Hub install flow, then enable or use the plugin in a chat where tools are available.
-
-Exact interface wording may vary between LM Studio versions.
-
-## Tools
-
-| Tool | Purpose |
-| --- | --- |
-| `run_python` | Run inline Python code and return output, errors, exit status, and the interpreter used. |
-| `run_python_file` | Run a Python file from the workspace with the selected interpreter. |
-| `run_python_interactive` | Run inline Python code in a visible terminal window where supported. |
-| `run_python_file_interactive` | Run a Python file in a visible terminal window where supported. |
-| `install_module` | Install a Python package for the selected interpreter. |
-| `uninstall_module` | Uninstall a Python package from the selected interpreter. |
-| `switch_python_version` | List or switch Python interpreters. |
-| `save_python_file` | Save a Python file inside the workspace. |
-| `read_python_file` | Read a Python file inside the workspace. |
-| `list_directory` | List files and folders inside the workspace. |
-| `edit_python_file` | Edit a Python file by text replacement. |
-| `edit_python_file_by_line` | Edit a Python file by line number. |
-| `check_for_bugs` | Check inline Python code with py_compile, ruff when available, and fallback AST checks. |
-| `check_for_bugs_in_file` | Check a Python file with py_compile, ruff when available, and fallback AST checks. |
-| `list_tools` | List the tools registered by the plugin. |
-
-## Python Interpreters
-
-Python tools use the currently selected interpreter. `run_python` reports `pythonExecutableUsed` so users can see which Python executable ran the code.
-
-Use `switch_python_version` to list or switch interpreters. Users may need to ensure Python is installed and discoverable. If supported by the tool, users can select an explicit executable path.
-
-## Interactive Windows
-
-`run_python_interactive` and `run_python_file_interactive` open a visible terminal/window where supported. They return immediately to LM Studio.
-
-The terminal remains open so the user can read output and errors. Windows desktop sessions are best supported. If no window opens, use the non-interactive tools or check platform support.
-
-## Workspace Files
-
-File tools operate inside the configured workspace/safe root. Path traversal outside the workspace should be blocked.
-
-Users should review files created or edited by an AI model.
-
-## Examples
-
-- Run this Python code and show stdout.
-- Save this script as `hello.py`.
-- Run `hello.py` with these arguments.
-- Check this code for syntax errors.
-- Install `colorama` for the selected Python interpreter.
-
-## Troubleshooting
-
-- Python not found: Install Python locally and make sure it is discoverable.
-- Wrong interpreter selected: Use `switch_python_version` to list and select the intended interpreter, then check `pythonExecutableUsed`.
-- Interactive window does not open: Use non-interactive tools or check whether visible terminal windows are supported on your platform.
-- Package install fails: Confirm the selected interpreter can run pip, the package name is valid, and the machine has the required permissions and network access.
-- File path rejected: Use a path inside the configured workspace.
-
-## License
-
-This plugin is licensed under the Apache License 2.0.
-
-## For Maintainers
-
-Run these from the plugin root:
-
-    npm install
-    npm run typecheck
-    npm run build
-    lms dev
-    lms login
-    lms push
-
-`lms dev` is for local development. `lms push` publishes the current plugin folder to LM Studio Hub. Check `manifest.json` before publishing.
+## Ignored Runtime Artifacts
+`.python-tools-audit.jsonl`, `.python-tools-outputs/`, `.venv/`, and `dist-test/` are excluded in `.gitignore` and `.npmignore`.

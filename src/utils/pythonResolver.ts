@@ -1,776 +1,374 @@
-import { spawn } from "node:child_process";
-import { stat } from "node:fs/promises";
-import path from "node:path";
+import { existsSync } from "fs";
+import { dirname, join, resolve } from "path";
+import { runQuickProbe } from "../runtime/execRunner";
+import type { InterpreterInfo, RuntimeConfig } from "../types";
 
-import { readPythonToolsConfig, writePythonToolsConfig } from "./pythonConfig";
+const cachedVersions = new Map<string, string>();
+let activeOverrideExecutable: string | null = null;
 
-export interface PythonProcessResult {
-  stdout: string;
-  stderr: string;
-  exitCode: number | null;
-  timedOut: boolean;
+export function setActiveInterpreterOverride(executable: string | null): void {
+  activeOverrideExecutable = executable;
 }
 
-export interface PythonRunProcessResult extends PythonProcessResult {
-  pythonExecutableUsed: string;
+export function getActiveInterpreterOverride(): string | null {
+  return activeOverrideExecutable;
 }
 
-export interface PythonCommand {
-  command: string;
-  argsPrefix: string[];
-  pythonExecutableUsed: string;
+function normalizePathKey(p: string): string {
+  const r = resolve(p);
+  return process.platform === "win32" ? r.toLowerCase() : r;
 }
 
-export interface PythonInterpreterInfo {
-  source: string;
-  command: string;
-  executablePath: string | null;
-  version: string | null;
-  usable: boolean;
-  error?: string;
-}
-
-export interface ActivePythonInfo {
-  executablePath: string;
-  version: string;
-}
-
-export interface ActivePythonStatus {
-  activePython: ActivePythonInfo | null;
-  warnings: string[];
-}
-
-export interface PythonResolutionAttempt {
-  command: string;
-  exitCode: number | null;
-  stderr: string;
-  timedOut: boolean;
-  spawnFailed: boolean;
-}
-
-export interface PythonExecutableValidationDiagnostic {
-  path: string;
-  exists: boolean;
-  isFile: boolean;
-  versionOutput: string | null;
-  accepted: boolean;
-  error: string | null;
-}
-
-export class PythonVersionResolutionError extends Error {
-  public readonly attempted: PythonResolutionAttempt[];
-  public readonly available: PythonInterpreterInfo[];
-  public readonly pythonLauncherOutput: string;
-  public readonly noMatchReason: string;
-  public readonly requestedVersion: string;
-  public readonly directPathCandidates: PythonExecutableValidationDiagnostic[];
-  public readonly activePython: ActivePythonInfo | null;
-
-  public constructor(
-    version: string,
-    attempted: PythonResolutionAttempt[],
-    available: PythonInterpreterInfo[],
-    pythonLauncherOutput: string,
-    noMatchReason: string,
-    directPathCandidates: PythonExecutableValidationDiagnostic[],
-    activePython: ActivePythonInfo | null,
-  ) {
-    super(`Unable to resolve Python ${version}.`);
-    this.name = "PythonVersionResolutionError";
-    this.requestedVersion = version;
-    this.attempted = attempted;
-    this.available = available;
-    this.pythonLauncherOutput = pythonLauncherOutput;
-    this.noMatchReason = noMatchReason;
-    this.directPathCandidates = directPathCandidates;
-    this.activePython = activePython;
+function detectVenvInfo(executable: string, workspaceRoots: string[]): { isVenv: boolean; isWorkspaceVenv: boolean; venvRoot?: string } {
+  const exeDir = dirname(executable);
+  const candidateRoot = dirname(exeDir);
+  const pyvenvCfg = join(candidateRoot, "pyvenv.cfg");
+  const condaMeta = join(exeDir, "conda-meta");
+  const isVenv = existsSync(pyvenvCfg) || existsSync(condaMeta);
+  if (!isVenv) {
+    return { isVenv: false, isWorkspaceVenv: false };
   }
-}
-
-const PYTHON_VERSION_REGEX = /^3(\.\d{1,2})?$/;
-const ENV_PYTHON_PATH = "PYTHON_TOOLS_PYTHON_PATH";
-
-const PYTHON_CANDIDATES: Array<{ command: string; argsPrefix: string[] }> = [
-  { command: "python", argsPrefix: [] },
-  { command: "python3", argsPrefix: [] },
-];
-
-export async function resolvePythonCommand(): Promise<PythonCommand> {
-  const configuredCommand = await resolveConfiguredPythonCommand();
-  if (configuredCommand !== null) {
-    return configuredCommand;
-  }
-
-  for (const candidate of PYTHON_CANDIDATES) {
-    const result = await spawnProcess(
-      candidate.command,
-      [...candidate.argsPrefix, "-c", "import sys; print(sys.executable)"],
-      5,
-    );
-
-    if (result.spawnFailed || result.result.timedOut || result.result.exitCode !== 0) {
-      continue;
-    }
-
-    const pythonExecutableUsed = result.result.stdout.trim();
-    if (pythonExecutableUsed.length === 0) {
-      continue;
-    }
-
-    return {
-      command: candidate.command,
-      argsPrefix: candidate.argsPrefix,
-      pythonExecutableUsed,
-    };
-  }
-
-  throw new Error("Unable to start Python. Tried configured path, `python`, and `python3`.");
-}
-
-export async function runResolvedPythonCommand(
-  pythonCommand: PythonCommand,
-  args: string[],
-  timeoutSeconds: number,
-): Promise<PythonRunProcessResult> {
-  const result = await spawnProcess(
-    pythonCommand.command,
-    [...pythonCommand.argsPrefix, ...args],
-    timeoutSeconds,
-  );
-
-  if (result.spawnFailed) {
-    throw new Error("Unable to start Python after resolving the Python executable.");
-  }
-
-  return {
-    ...result.result,
-    pythonExecutableUsed: pythonCommand.pythonExecutableUsed,
-  };
-}
-
-export async function listPythonInterpreters(): Promise<PythonInterpreterInfo[]> {
-  const interpreters: PythonInterpreterInfo[] = [];
-
-  if (process.platform === "win32") {
-    for (const version of ["3.12", "3.13", "3.14"]) {
-      interpreters.push(...await listDirectWindowsPythonCandidates(version));
-    }
-  }
-
-  const activeStatus = await getActivePythonStatus();
-  if (activeStatus.activePython !== null) {
-    interpreters.push({
-      source: "active-config",
-      command: activeStatus.activePython.executablePath,
-      executablePath: activeStatus.activePython.executablePath,
-      version: activeStatus.activePython.version,
-      usable: true,
-    });
-  }
-
-  const commonCommands: Array<{ source: string; command: string; argsPrefix: string[] }> = [
-    { source: "python", command: "python", argsPrefix: [] },
-    { source: "python3", command: "python3", argsPrefix: [] },
-  ];
-
-  for (const candidate of commonCommands) {
-    interpreters.push(await probePythonCommand(candidate.source, candidate.command, candidate.argsPrefix));
-  }
-
-  return dedupeInterpreters(interpreters);
-}
-
-export async function getActivePythonStatus(): Promise<ActivePythonStatus> {
-  const warnings: string[] = [];
-  const config = await readPythonToolsConfig();
-
-  if (config.pythonExecutablePath !== undefined) {
-    try {
-      const validation = await validatePythonExecutablePath(config.pythonExecutablePath);
-      return {
-        activePython: {
-          executablePath: validation.executablePath,
-          version: validation.version,
-        },
-        warnings,
-      };
-    } catch (error) {
-      warnings.push(`Configured Python interpreter is invalid and was ignored: ${getErrorMessage(error)}`);
-    }
-  }
-
-  const envPythonPath = process.env[ENV_PYTHON_PATH];
-  if (envPythonPath !== undefined && envPythonPath.trim().length > 0) {
-    try {
-      const validation = await validatePythonExecutablePath(envPythonPath);
-      return {
-        activePython: {
-          executablePath: validation.executablePath,
-          version: validation.version,
-        },
-        warnings,
-      };
-    } catch (error) {
-      warnings.push(`${ENV_PYTHON_PATH} is invalid and was ignored: ${getErrorMessage(error)}`);
-    }
-  }
-
-  try {
-    const pythonCommand = await resolveFallbackPythonCommand();
-    const validation = await validatePythonExecutablePath(pythonCommand.pythonExecutableUsed);
-    return {
-      activePython: {
-        executablePath: validation.executablePath,
-        version: validation.version,
-      },
-      warnings,
-    };
-  } catch (error) {
-    warnings.push(getErrorMessage(error));
-    return {
-      activePython: null,
-      warnings,
-    };
-  }
-}
-
-export async function setPythonExecutablePath(executablePath: string): Promise<ActivePythonInfo> {
-  const validation = await validatePythonExecutablePath(executablePath);
-  await writePythonToolsConfig({
-    pythonExecutablePath: validation.executablePath,
+  const rootKey = normalizePathKey(candidateRoot);
+  const isWorkspaceVenv = workspaceRoots.some((ws) => {
+    const wsKey = normalizePathKey(ws);
+    return rootKey === wsKey || rootKey.startsWith(wsKey + (process.platform === "win32" ? "\\" : "/"));
   });
-
-  return {
-    executablePath: validation.executablePath,
-    version: validation.version,
-  };
+  return { isVenv: true, isWorkspaceVenv, venvRoot: candidateRoot };
 }
 
-export async function resolvePythonVersion(version: string): Promise<ActivePythonInfo> {
-  validatePythonVersion(version);
-
-  if (version === "3") {
-    throw new PythonVersionResolutionError(
-      version,
-      [],
-      [],
-      "",
-      "Please specify a minor version like 3.12, 3.13, or 3.14.",
-      [],
-      (await getActivePythonStatus()).activePython,
-    );
+export function getWorkspaceVenvPython(workspaceRoot: string): string | null {
+  const candidates =
+    process.platform === "win32"
+      ? [join(workspaceRoot, ".venv", "Scripts", "python.exe"), join(workspaceRoot, "venv", "Scripts", "python.exe")]
+      : [join(workspaceRoot, ".venv", "bin", "python"), join(workspaceRoot, "venv", "bin", "python")];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
   }
-
-  const attempted: PythonResolutionAttempt[] = [];
-  const directPathCandidates: PythonExecutableValidationDiagnostic[] = [];
-  const available: PythonInterpreterInfo[] = [];
-
-  for (const candidatePath of getWindowsPythonCandidatePaths(version)) {
-    const diagnostic = await validatePythonExecutable(candidatePath, version);
-    directPathCandidates.push(diagnostic);
-
-    if (diagnostic.accepted) {
-      return {
-        executablePath: candidatePath,
-        version: diagnostic.versionOutput ?? `Python ${version}`,
-      };
-    }
-
-    available.push({
-      source: "windows-direct-path",
-      command: candidatePath,
-      executablePath: candidatePath,
-      version: diagnostic.versionOutput,
-      usable: false,
-      error: diagnostic.error ?? "Candidate did not match requested version.",
-    });
-  }
-
-  const pathFallback = await resolveFromPathCommands(version);
-  attempted.push(...pathFallback.attempted);
-
-  if (pathFallback.activePython !== null) {
-    return pathFallback.activePython;
-  }
-
-  const activeStatus = await getActivePythonStatus();
-  throw new PythonVersionResolutionError(
-    version,
-    attempted,
-    available,
-    "",
-    `No generic candidate path or PATH command resolved Python ${version}.`,
-    directPathCandidates,
-    activeStatus.activePython,
-  );
-}
-
-export async function validatePythonExecutablePath(
-  executablePath: string,
-  requestedVersion?: string,
-): Promise<ActivePythonInfo> {
-  validateExecutablePathInput(executablePath);
-
-  const stats = await stat(executablePath);
-  if (!stats.isFile()) {
-    throw new Error("Python executable path must point to a file.");
-  }
-
-  const result = await spawnProcess(executablePath, ["--version"], 5);
-  if (result.spawnFailed) {
-    throw new Error("Unable to start Python executable.");
-  }
-
-  if (result.result.timedOut) {
-    throw new Error("Python executable timed out while checking --version.");
-  }
-
-  if (result.result.exitCode !== 0) {
-    throw new Error("Python executable did not return a successful --version result.");
-  }
-
-  const version = `${result.result.stdout}${result.result.stderr}`.trim();
-  if (!version.toLowerCase().startsWith("python ")) {
-    throw new Error("Executable does not appear to be Python.");
-  }
-
-  if (requestedVersion !== undefined && !version.startsWith(`Python ${requestedVersion}`)) {
-    throw new Error(`Executable version ${JSON.stringify(version)} does not match requested Python ${requestedVersion}.`);
-  }
-
-  return {
-    executablePath,
-    version,
-  };
-}
-
-export function validatePythonVersion(version: string): void {
-  if (!PYTHON_VERSION_REGEX.test(version)) {
-    throw new Error("version must be a simple Python 3 version such as `3`, `3.12`, or `3.14`.");
-  }
-}
-
-async function resolveConfiguredPythonCommand(): Promise<PythonCommand | null> {
-  const config = await readPythonToolsConfig();
-  if (config.pythonExecutablePath !== undefined) {
-    const configuredCommand = await pythonCommandFromPath(config.pythonExecutablePath);
-    if (configuredCommand !== null) {
-      return configuredCommand;
-    }
-  }
-
-  const envPythonPath = process.env[ENV_PYTHON_PATH];
-  if (envPythonPath !== undefined && envPythonPath.trim().length > 0) {
-    return await pythonCommandFromPath(envPythonPath);
-  }
-
   return null;
 }
 
-async function resolveFallbackPythonCommand(): Promise<PythonCommand> {
-  for (const candidate of PYTHON_CANDIDATES) {
-    const command = await pythonCommandFromCommand(candidate.command, candidate.argsPrefix);
-    if (command !== null) {
-      return command;
-    }
-  }
+export async function probePythonVersion(executable: string): Promise<string | null> {
+  const key = normalizePathKey(executable);
+  const cached = cachedVersions.get(key);
+  if (cached) return cached;
 
-  throw new Error("Unable to start Python. Tried `python` and `python3`.");
+  const res = await runQuickProbe(executable, ["--version"], 4000);
+  if (res.exitCode !== 0) return null;
+  const combined = `${res.stdout} ${res.stderr}`.trim();
+  const match = combined.match(/Python\s+([0-9]+\.[0-9]+\.[0-9]+)/i);
+  if (!match) return null;
+  const version = match[1]!;
+  cachedVersions.set(key, version);
+  return version;
 }
 
-async function pythonCommandFromPath(executablePath: string): Promise<PythonCommand | null> {
+export async function isUvAvailable(): Promise<boolean> {
+  const res = await runQuickProbe("uv", ["--version"], 3000);
+  return res.exitCode === 0 && !res.error;
+}
+
+export async function isRuffAvailable(): Promise<boolean> {
+  const res = await runQuickProbe("ruff", ["--version"], 3000);
+  return res.exitCode === 0 && !res.error;
+}
+
+export async function isPytestAvailable(interpreter: string): Promise<boolean> {
+  const res = await runQuickProbe(interpreter, ["-m", "pytest", "--version"], 4000);
+  return res.exitCode === 0 && !res.error;
+}
+
+async function discoverPyLauncher(): Promise<Array<{ executable: string; version: string; isDefault: boolean }>> {
+  if (process.platform !== "win32") return [];
+  const res = await runQuickProbe("py", ["-0p"], 4000);
+  if (res.exitCode !== 0 || !res.stdout) return [];
+
+  const found: Array<{ executable: string; version: string; isDefault: boolean }> = [];
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Formats: "-V:3.14 *        C:\...\python.exe" or "-3.12-64   C:\...\python.exe"
+    const match = line.match(/^(-V:)?([0-9.]+(?:-\d+)?)\s*(\*)?\s+(.+)$/i);
+    if (!match) continue;
+    const isDefault = Boolean(match[3]);
+    const exePath = match[4]!.trim();
+    if (!existsSync(exePath)) continue;
+    found.push({ executable: exePath, version: match[2]!, isDefault });
+  }
+  return found;
+}
+
+async function discoverWherePython(): Promise<string[]> {
+  const cmd = process.platform === "win32" ? "where.exe" : "which";
+  const arg = process.platform === "win32" ? "python" : "python3";
+  const res = await runQuickProbe(cmd, [arg], 4000);
+  if (res.exitCode !== 0 || !res.stdout) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && existsSync(l) && !/WindowsApps\\python/i.test(l));
+}
+
+async function discoverCondaEnvs(): Promise<string[]> {
+  const res = await runQuickProbe("conda", ["env", "list", "--json"], 5000);
+  if (res.exitCode !== 0 || !res.stdout) return [];
   try {
-    const validation = await validatePythonExecutablePath(executablePath);
-    return {
-      command: validation.executablePath,
-      argsPrefix: [],
-      pythonExecutableUsed: validation.executablePath,
-    };
+    const parsed = JSON.parse(res.stdout) as { envs?: string[] };
+    const out: string[] = [];
+    for (const envDir of parsed.envs ?? []) {
+      const exe = process.platform === "win32" ? join(envDir, "python.exe") : join(envDir, "bin", "python");
+      if (existsSync(exe)) out.push(exe);
+    }
+    return out;
   } catch {
-    return null;
+    return [];
   }
 }
 
-async function pythonCommandFromCommand(command: string, argsPrefix: string[]): Promise<PythonCommand | null> {
-  const result = await spawnProcess(
-    command,
-    [...argsPrefix, "-c", "import sys; print(sys.executable)"],
-    5,
-  );
+export async function listAvailableInterpreters(config: RuntimeConfig): Promise<InterpreterInfo[]> {
+  const seen = new Set<string>();
+  const results: InterpreterInfo[] = [];
 
-  if (result.spawnFailed || result.result.timedOut || result.result.exitCode !== 0) {
-    return null;
-  }
-
-  const pythonExecutableUsed = result.result.stdout.trim();
-  if (pythonExecutableUsed.length === 0) {
-    return null;
-  }
-
-  return {
-    command,
-    argsPrefix,
-    pythonExecutableUsed,
+  const pushCandidate = async (
+    executable: string,
+    source: InterpreterInfo["source"],
+    isDefault = false,
+    versionHint?: string,
+  ) => {
+    if (!executable || !existsSync(executable)) return;
+    const key = normalizePathKey(executable);
+    if (seen.has(key)) return;
+    const version = versionHint && /^\d+\.\d+\.\d+/.test(versionHint)
+      ? versionHint
+      : (await probePythonVersion(executable)) ?? versionHint ?? "unknown";
+    if (version === "unknown") return;
+    seen.add(key);
+    const venv = detectVenvInfo(executable, config.workspaceRoots);
+    results.push({
+      executable: resolve(executable),
+      version,
+      source: venv.isVenv && source === "path" ? "venv" : source,
+      isVenv: venv.isVenv,
+      isWorkspaceVenv: venv.isWorkspaceVenv,
+      venvRoot: venv.venvRoot,
+      isDefault,
+    });
   };
+
+  if (config.pythonPathMode === "manual" && config.manualPythonPath) {
+    await pushCandidate(config.manualPythonPath, "manual", true);
+  }
+  if (activeOverrideExecutable) {
+    await pushCandidate(activeOverrideExecutable, "config", false);
+  }
+  for (const root of config.workspaceRoots) {
+    const venvPy = getWorkspaceVenvPython(root);
+    if (venvPy) {
+      await pushCandidate(venvPy, "venv", false);
+    }
+  }
+
+  const [pyList, pathList, condaList] = await Promise.all([
+    discoverPyLauncher(),
+    discoverWherePython(),
+    discoverCondaEnvs(),
+  ]);
+
+  for (const entry of pyList) {
+    await pushCandidate(entry.executable, "py-launcher", entry.isDefault, entry.version);
+  }
+  for (const exe of condaList) {
+    await pushCandidate(exe, "conda", false);
+  }
+  for (const exe of pathList) {
+    await pushCandidate(exe, "path", false);
+  }
+
+  return results;
 }
 
-function toResolutionAttempt(
-  command: string,
-  args: string[],
-  result: { spawnFailed: true } | { spawnFailed: false; result: PythonProcessResult },
-): PythonResolutionAttempt {
-  if (result.spawnFailed) {
+export async function resolveActiveInterpreter(config: RuntimeConfig): Promise<InterpreterInfo> {
+  // 1. Explicit manual mode in LM Studio global config
+  if (config.pythonPathMode === "manual" && config.manualPythonPath) {
+    if (!existsSync(config.manualPythonPath)) {
+      throw new Error(`Configured manual Python path does not exist: "${config.manualPythonPath}"`);
+    }
+    const ver = await probePythonVersion(config.manualPythonPath);
+    if (!ver) {
+      throw new Error(`Configured manual Python path is not a valid Python executable: "${config.manualPythonPath}"`);
+    }
+    const venv = detectVenvInfo(config.manualPythonPath, config.workspaceRoots);
     return {
-      command: formatCommand(command, args),
-      exitCode: null,
-      stderr: "Unable to start process.",
-      timedOut: false,
-      spawnFailed: true,
+      executable: resolve(config.manualPythonPath),
+      version: ver,
+      source: "manual",
+      isVenv: venv.isVenv,
+      isWorkspaceVenv: venv.isWorkspaceVenv,
+      venvRoot: venv.venvRoot,
+      isDefault: true,
     };
   }
 
-  return {
-    command: formatCommand(command, args),
-    exitCode: result.result.exitCode,
-    stderr: trimDiagnosticOutput(result.result.stderr),
-    timedOut: result.result.timedOut,
-    spawnFailed: false,
-  };
-}
-
-function findMatchingLauncherEntry(
-  available: PythonInterpreterInfo[],
-  requestedVersion: string,
-): PythonInterpreterInfo | null {
-  if (requestedVersion === "3") {
-    return available.find((interpreter) => interpreter.executablePath !== null && interpreter.usable) ?? null;
-  }
-
-  return available.find((interpreter) => interpreter.version === requestedVersion && interpreter.executablePath !== null) ?? null;
-}
-
-export function getWindowsPythonCandidatePaths(version: string): string[] {
-  const compactVersion = version.replace(".", "");
-  const localAppData = process.env.LOCALAPPDATA;
-  const programFiles = process.env.ProgramFiles;
-  const programFilesX86 = process.env["ProgramFiles(x86)"];
-  const paths: string[] = [];
-
-  if (localAppData !== undefined && localAppData.trim().length > 0) {
-    if (version === "3.14") {
-      paths.push(path.join(localAppData, "Python", "pythoncore-3.14-64", "python.exe"));
-    }
-
-    paths.push(path.join(localAppData, "Programs", "Python", `Python${compactVersion}`, "python.exe"));
-  }
-
-  if (programFiles !== undefined && programFiles.trim().length > 0) {
-    paths.push(path.join(programFiles, `Python${compactVersion}`, "python.exe"));
-  }
-
-  if (programFilesX86 !== undefined && programFilesX86.trim().length > 0) {
-    paths.push(path.join(programFilesX86, `Python${compactVersion}`, "python.exe"));
-  }
-
-  return dedupeStrings(paths);
-}
-
-export async function validatePythonExecutable(
-  executablePath: string,
-  requestedVersion?: string,
-): Promise<PythonExecutableValidationDiagnostic> {
-  const diagnostic: PythonExecutableValidationDiagnostic = {
-    path: executablePath,
-    exists: false,
-    isFile: false,
-    versionOutput: null,
-    accepted: false,
-    error: null,
-  };
-
-  try {
-    validateExecutablePathInput(executablePath);
-
-    const stats = await stat(executablePath);
-    diagnostic.exists = true;
-    diagnostic.isFile = stats.isFile();
-
-    if (!diagnostic.isFile) {
-      diagnostic.error = "Path exists but is not a file.";
-      return diagnostic;
-    }
-
-    const result = await spawnProcess(executablePath, ["--version"], 5);
-    if (result.spawnFailed) {
-      diagnostic.error = "Unable to start Python executable.";
-      return diagnostic;
-    }
-
-    diagnostic.versionOutput = `${result.result.stdout}${result.result.stderr}`.trim();
-
-    if (result.result.timedOut) {
-      diagnostic.error = "Python executable timed out while checking --version.";
-      return diagnostic;
-    }
-
-    if (result.result.exitCode !== 0) {
-      diagnostic.error = "Python executable did not return a successful --version result.";
-      return diagnostic;
-    }
-
-    if (!diagnostic.versionOutput.toLowerCase().startsWith("python ")) {
-      diagnostic.error = "Executable does not appear to be Python.";
-      return diagnostic;
-    }
-
-    if (requestedVersion !== undefined && !diagnostic.versionOutput.startsWith(`Python ${requestedVersion}`)) {
-      diagnostic.error = `Executable version ${JSON.stringify(diagnostic.versionOutput)} does not match requested Python ${requestedVersion}.`;
-      return diagnostic;
-    }
-
-    diagnostic.accepted = true;
-    return diagnostic;
-  } catch (error) {
-    diagnostic.error = getErrorMessage(error);
-    return diagnostic;
-  }
-}
-
-async function listDirectWindowsPythonCandidates(version: string): Promise<PythonInterpreterInfo[]> {
-  const interpreters: PythonInterpreterInfo[] = [];
-
-  for (const candidatePath of getWindowsPythonCandidatePaths(version)) {
-    const diagnostic = await validatePythonExecutable(candidatePath, version);
-    const interpreter: PythonInterpreterInfo = {
-      source: "windows-direct-path",
-      command: candidatePath,
-      executablePath: candidatePath,
-      version: diagnostic.versionOutput,
-      usable: diagnostic.accepted,
-    };
-
-    if (diagnostic.error !== null) {
-      interpreter.error = diagnostic.error;
-    }
-
-    interpreters.push(interpreter);
-  }
-
-  return interpreters;
-}
-
-async function resolveFromPathCommands(version: string): Promise<{
-  activePython: ActivePythonInfo | null;
-  attempted: PythonResolutionAttempt[];
-}> {
-  const attempted: PythonResolutionAttempt[] = [];
-
-  for (const candidate of PYTHON_CANDIDATES) {
-    const result = await spawnProcess(
-      candidate.command,
-      [...candidate.argsPrefix, "-c", "import sys; print(sys.executable)"],
-      5,
-    );
-    attempted.push(toResolutionAttempt(candidate.command, [...candidate.argsPrefix, "-c", "import sys; print(sys.executable)"], result));
-
-    if (result.spawnFailed || result.result.timedOut || result.result.exitCode !== 0) {
-      continue;
-    }
-
-    const executablePath = result.result.stdout.trim().split(/\r?\n/)[0]?.trim();
-    if (executablePath === undefined || executablePath.length === 0) {
-      continue;
-    }
-
-    const diagnostic = await validatePythonExecutable(executablePath, version);
-    attempted.push(toResolutionAttempt(executablePath, ["--version"], await spawnProcess(executablePath, ["--version"], 3)));
-
-    if (diagnostic.accepted) {
+  // 2. Runtime switch override (from python_env switch)
+  if (activeOverrideExecutable && existsSync(activeOverrideExecutable)) {
+    const ver = await probePythonVersion(activeOverrideExecutable);
+    if (ver) {
+      const venv = detectVenvInfo(activeOverrideExecutable, config.workspaceRoots);
       return {
-        activePython: {
-          executablePath,
-          version: diagnostic.versionOutput ?? `Python ${version}`,
-        },
-        attempted,
+        executable: resolve(activeOverrideExecutable),
+        version: ver,
+        source: "config",
+        isVenv: venv.isVenv,
+        isWorkspaceVenv: venv.isWorkspaceVenv,
+        venvRoot: venv.venvRoot,
       };
     }
   }
 
-  return { activePython: null, attempted };
-}
-
-async function probePythonCommand(
-  source: string,
-  command: string,
-  argsPrefix: string[],
-): Promise<PythonInterpreterInfo> {
-  const commandLabel = [command, ...argsPrefix].join(" ");
-  const resolvedCommand = await pythonCommandFromCommand(command, argsPrefix);
-
-  if (resolvedCommand === null) {
-    return {
-      source,
-      command: commandLabel,
-      executablePath: null,
-      version: null,
-      usable: false,
-      error: "Command did not resolve to a usable Python interpreter.",
-    };
-  }
-
-  return await probePythonExecutable(source, commandLabel, resolvedCommand.pythonExecutableUsed);
-}
-
-async function probePythonExecutable(
-  source: string,
-  command: string,
-  executablePath: string,
-): Promise<PythonInterpreterInfo> {
-  try {
-    const validation = await validatePythonExecutablePath(executablePath);
-    return {
-      source,
-      command,
-      executablePath: validation.executablePath,
-      version: validation.version,
-      usable: true,
-    };
-  } catch (error) {
-    return {
-      source,
-      command,
-      executablePath,
-      version: null,
-      usable: false,
-      error: getErrorMessage(error),
-    };
-  }
-}
-
-function dedupeInterpreters(interpreters: PythonInterpreterInfo[]): PythonInterpreterInfo[] {
-  const seen = new Set<string>();
-  const deduped: PythonInterpreterInfo[] = [];
-
-  for (const interpreter of interpreters) {
-    const key = interpreter.executablePath ?? `${interpreter.source}:${interpreter.command}`;
-    const normalizedKey = key.toLowerCase();
-    if (seen.has(normalizedKey)) {
-      continue;
-    }
-
-    seen.add(normalizedKey);
-    deduped.push(interpreter);
-  }
-
-  return deduped;
-}
-
-function dedupeStrings(values: string[]): string[] {
-  const seen = new Set<string>();
-  const deduped: string[] = [];
-
-  for (const value of values) {
-    const normalizedValue = value.toLowerCase();
-    if (seen.has(normalizedValue)) {
-      continue;
-    }
-
-    seen.add(normalizedValue);
-    deduped.push(value);
-  }
-
-  return deduped;
-}
-
-function validateExecutablePathInput(executablePath: string): void {
-  if (executablePath.trim().length === 0) {
-    throw new Error("Python executable path is required.");
-  }
-
-  if (executablePath.length > 500) {
-    throw new Error("Python executable path must be 500 characters or fewer.");
-  }
-
-  if (executablePath.includes("\n") || executablePath.includes("\r")) {
-    throw new Error("Python executable path must not contain newline characters.");
-  }
-}
-
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Unknown error.";
-}
-
-function formatCommand(command: string, args: string[]): string {
-  return [command, ...args].join(" ");
-}
-
-function trimDiagnosticOutput(value: string): string {
-  const trimmedValue = value.trim();
-  if (trimmedValue.length <= 500) {
-    return trimmedValue;
-  }
-
-  return `${trimmedValue.slice(0, 500)}...`;
-}
-
-function spawnProcess(
-  executable: string,
-  args: string[],
-  timeoutSeconds: number,
-): Promise<{ spawnFailed: true } | { spawnFailed: false; result: PythonProcessResult }> {
-  return new Promise((resolve) => {
-    const child = spawn(executable, args, {
-      shell: false,
-      windowsHide: true,
-    });
-
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      child.kill();
-    }, timeoutSeconds * 1000);
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-
-    child.on("error", () => {
-      if (settled) {
-        return;
+  // 3. Workspace-local .venv (strongly preferred for isolation)
+  for (const root of config.workspaceRoots) {
+    const venvPy = getWorkspaceVenvPython(root);
+    if (venvPy) {
+      const ver = await probePythonVersion(venvPy);
+      if (ver) {
+        return {
+          executable: resolve(venvPy),
+          version: ver,
+          source: "venv",
+          isVenv: true,
+          isWorkspaceVenv: true,
+          venvRoot: dirname(dirname(venvPy)),
+        };
       }
+    }
+  }
 
-      settled = true;
-      clearTimeout(timeout);
-      resolve({ spawnFailed: true });
-    });
+  // 4. First discovered interpreter from py launcher / conda / PATH
+  const list = await listAvailableInterpreters(config);
+  const preferred = list.find((i) => i.isDefault) ?? list[0];
+  if (!preferred) {
+    throw new Error("No usable Python interpreter found. Install Python 3 or configure manualPythonPath.");
+  }
+  return preferred;
+}
 
-    child.on("close", (exitCode) => {
-      if (settled) {
-        return;
-      }
+export async function switchInterpreter(
+  target: string,
+  config: RuntimeConfig,
+): Promise<{
+  ok: boolean;
+  interpreter?: InterpreterInfo;
+  scope?: "session";
+  note?: string;
+  error?: string;
+}> {
+  const query = target.trim();
+  if (!query) {
+    return { ok: false, error: "Specify a Python version (e.g. '3.13'), path, or 'workspace-venv'." };
+  }
 
-      settled = true;
-      clearTimeout(timeout);
-      resolve({
-        spawnFailed: false,
-        result: {
-          stdout,
-          stderr,
-          exitCode,
-          timedOut,
-        },
-      });
-    });
-  });
+  if (config.pythonPathMode === "manual" && config.manualPythonPath) {
+    return {
+      ok: false,
+      error:
+        `Cannot switch interpreter while Global 'pythonPathMode' is set to 'manual' (${config.manualPythonPath}). ` +
+        `Switch 'pythonPathMode' to 'auto' in LM Studio global plugin settings or update 'manualPythonPath'.`,
+    };
+  }
+
+  const sessionNote =
+    "Session-scoped override only (in-memory). Resets to auto-detection when the plugin reloads; " +
+    "does not modify global LM Studio config.";
+
+  if (query.toLowerCase() === "reset" || query.toLowerCase() === "auto") {
+    activeOverrideExecutable = null;
+    const resolved = await resolveActiveInterpreter(config);
+    return {
+      ok: true,
+      interpreter: resolved,
+      scope: "session",
+      note: "Cleared session-scoped override and reverted to auto-detection.",
+    };
+  }
+
+  if (existsSync(query)) {
+    const ver = await probePythonVersion(query);
+    if (!ver) return { ok: false, error: `"${query}" is not a valid Python executable.` };
+    activeOverrideExecutable = resolve(query);
+    const venv = detectVenvInfo(query, config.workspaceRoots);
+    return {
+      ok: true,
+      scope: "session",
+      note: sessionNote,
+      interpreter: {
+        executable: resolve(query),
+        version: ver,
+        source: "config",
+        isVenv: venv.isVenv,
+        isWorkspaceVenv: venv.isWorkspaceVenv,
+        venvRoot: venv.venvRoot,
+      },
+    };
+  }
+
+  const all = await listAvailableInterpreters(config);
+  const matched =
+    all.find((i) => i.version === query || i.version.startsWith(query)) ??
+    all.find((i) => query.toLowerCase() === "workspace-venv" && i.isWorkspaceVenv) ??
+    all.find((i) => i.executable.toLowerCase().includes(query.toLowerCase()));
+
+  if (!matched) {
+    return {
+      ok: false,
+      error: `No installed Python interpreter matched "${query}". Found: ${all.map((i) => `${i.version} (${i.executable})`).join(", ") || "none"}`,
+    };
+  }
+
+  activeOverrideExecutable = matched.executable;
+  return { ok: true, interpreter: matched, scope: "session", note: sessionNote };
+}
+
+export async function createWorkspaceVenv(
+  workspaceRoot: string,
+  baseInterpreter: string,
+  venvName = ".venv",
+): Promise<{ ok: boolean; venvPath?: string; pythonPath?: string; backend?: "uv" | "venv"; output: string; error?: string }> {
+  const safeName = venvName.replace(/[^a-zA-Z0-9._-]/g, "");
+  if (!safeName || safeName === "." || safeName === "..") {
+    return { ok: false, output: "", error: `Invalid venv directory name "${venvName}".` };
+  }
+  const venvPath = join(workspaceRoot, safeName);
+  const useUv = await isUvAvailable();
+
+  const res = useUv
+    ? await runQuickProbe("uv", ["venv", venvPath, "--python", baseInterpreter], 60000, workspaceRoot)
+    : await runQuickProbe(baseInterpreter, ["-m", "venv", venvPath], 60000, workspaceRoot);
+
+  const output = `${res.stdout}${res.stderr ? `\n${res.stderr}` : ""}`.trim();
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      backend: useUv ? "uv" : "venv",
+      output,
+      error: res.error ?? `Failed to create virtual environment (exit ${res.exitCode}).`,
+    };
+  }
+
+  const pyExe = process.platform === "win32" ? join(venvPath, "Scripts", "python.exe") : join(venvPath, "bin", "python");
+  if (!existsSync(pyExe)) {
+    return {
+      ok: false,
+      backend: useUv ? "uv" : "venv",
+      output,
+      error: `Virtual environment created, but Python executable not found at "${pyExe}".`,
+    };
+  }
+
+  activeOverrideExecutable = resolve(pyExe);
+  return {
+    ok: true,
+    venvPath,
+    pythonPath: resolve(pyExe),
+    backend: useUv ? "uv" : "venv",
+    output,
+  };
 }

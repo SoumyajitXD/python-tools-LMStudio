@@ -1,39 +1,38 @@
-import { type PluginContext } from "@lmstudio/sdk";
+import type { PluginContext } from "@lmstudio/sdk";
+import { configSchematics, globalConfigSchematics } from "./config";
+import { createToolsProvider, type PluginRuntime } from "./toolsProvider";
 
-import { checkForBugsTool } from "./tools/checkForBugs";
-import { checkForBugsInFileTool } from "./tools/checkForBugsInFile";
-import { editPythonFileTool } from "./tools/editPythonFile";
-import { editPythonFileByLineTool } from "./tools/editPythonFileByLine";
-import { installModuleTool } from "./tools/installModule";
-import { listDirectoryTool } from "./tools/listDirectory";
-import { listToolsTool } from "./tools/listTools";
-import { readPythonFileTool } from "./tools/readPythonFile";
-import { runPythonTool } from "./tools/runPython";
-import { runPythonFileTool } from "./tools/runPythonFile";
-import { runPythonFileInteractiveTool } from "./tools/runPythonFileInteractive";
-import { runPythonInteractiveTool } from "./tools/runPythonInteractive";
-import { savePythonFileTool } from "./tools/savePythonFile";
-import { switchPythonVersionTool } from "./tools/switchPythonVersion";
-import { uninstallModuleTool } from "./tools/uninstallModule";
+let shutdownHooksRegistered = false;
+const activeRuntimes = new Set<{ current?: PluginRuntime }>();
 
-export async function main(context: PluginContext) {
-  context.withToolsProvider(async () => {
-    return [
-      runPythonTool,
-      runPythonFileTool,
-      runPythonInteractiveTool,
-      runPythonFileInteractiveTool,
-      installModuleTool,
-      uninstallModuleTool,
-      switchPythonVersionTool,
-      savePythonFileTool,
-      readPythonFileTool,
-      listDirectoryTool,
-      editPythonFileTool,
-      editPythonFileByLineTool,
-      checkForBugsTool,
-      checkForBugsInFileTool,
-      listToolsTool,
-    ];
-  });
+function registerShutdownHooks(): void {
+  if (shutdownHooksRegistered) return;
+  shutdownHooksRegistered = true;
+
+  const disposeAll = () => {
+    for (const ref of activeRuntimes) {
+      void ref.current?.dispose();
+    }
+  };
+  const disposeAllSync = () => {
+    for (const ref of activeRuntimes) {
+      ref.current?.disposeSync();
+    }
+  };
+
+  process.once("SIGINT", disposeAll);
+  process.once("SIGTERM", disposeAll);
+  process.once("beforeExit", disposeAll);
+  process.once("exit", disposeAllSync);
+}
+
+export async function main(context: PluginContext): Promise<void> {
+  const runtimeRef: { current?: PluginRuntime } = {};
+  activeRuntimes.add(runtimeRef);
+  registerShutdownHooks();
+
+  context
+    .withConfigSchematics(configSchematics)
+    .withGlobalConfigSchematics(globalConfigSchematics)
+    .withToolsProvider(createToolsProvider(runtimeRef));
 }

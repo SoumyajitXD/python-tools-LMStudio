@@ -1,169 +1,181 @@
-import { resolvePythonCommand, runResolvedPythonCommand } from "./pythonResolver";
+import { runBoundedProcess } from "../runtime/execRunner";
+import { validatePackageSpecs } from "../security/pythonAstGate";
+import type { InterpreterInfo, RuntimeConfig } from "../types";
+import { isUvAvailable } from "./pythonResolver";
 
-export interface PythonPackageInstallRequest {
-  packages: string[];
-  upgrade: boolean;
-  timeoutSeconds: number;
+export interface PackageOperationResult {
+  ok: boolean;
+  action: "install_packages" | "uninstall_packages" | "list_packages";
+  backend?: "uv" | "pip";
+  interpreter: string;
+  isVenv: boolean;
+  packages?: string[];
+  output?: string;
+  error?: string;
+  rejectedSpecs?: Array<{ spec: string; reason: string }>;
 }
 
-export interface PythonPackageInstallResult {
-  pythonExecutableUsed: string;
-  packages: string[];
-  stdout: string;
-  stderr: string;
-  exitCode: number | null;
-  timedOut: boolean;
-  success: boolean;
-}
-
-export interface PythonPackageUninstallRequest {
-  packages: string[];
-  yes: boolean;
-  timeoutSeconds: number;
-}
-
-export interface PythonPackageUninstallResult {
-  pythonExecutableUsed: string;
-  packages: string[];
-  stdout: string;
-  stderr: string;
-  exitCode: number | null;
-  timedOut: boolean;
-  success: boolean;
-}
-
-const DEFAULT_TIMEOUT_SECONDS = 120;
-const MIN_TIMEOUT_SECONDS = 10;
-const MAX_TIMEOUT_SECONDS = 600;
-const MAX_PACKAGES = 10;
-const MAX_PACKAGE_SPEC_LENGTH = 120;
-const DISALLOWED_PACKAGE_SPEC_CHARACTERS = /[;&|`$\r\n\\]/;
-const DISALLOWED_UNINSTALL_PACKAGE_SPEC_CHARACTERS = /[;&|`$\r\n\\/]/;
-
-export async function installPythonPackages(
-  request: PythonPackageInstallRequest,
-): Promise<PythonPackageInstallResult> {
-  const packages = validateInstallRequest(request.packages, request.timeoutSeconds);
-  const pythonCommand = await resolvePythonCommand();
-
-  const args = ["-m", "pip", "install"];
-  if (request.upgrade) {
-    args.push("--upgrade");
+function checkMutationAllowed(
+  interpreter: InterpreterInfo,
+  config: RuntimeConfig,
+  action: "install_packages" | "uninstall_packages",
+): PackageOperationResult | null {
+  if (config.effectiveExecutionMode === "disabled" || config.effectiveExecutionMode === "read-only") {
+    return {
+      ok: false,
+      action,
+      interpreter: interpreter.executable,
+      isVenv: interpreter.isVenv,
+      error: `Package mutation is blocked in '${config.effectiveExecutionMode}' mode.`,
+    };
   }
-  args.push(...packages);
 
-  const result = await runResolvedPythonCommand(pythonCommand, args, request.timeoutSeconds);
+  if (!interpreter.isVenv && !config.allowGlobalPipMutation) {
+    return {
+      ok: false,
+      action,
+      interpreter: interpreter.executable,
+      isVenv: false,
+      error:
+        "Blocked: refusing to mutate global system Python packages. Create/activate a workspace .venv (python_env action='create_venv') or enable allowGlobalPipMutation in plugin config.",
+    };
+  }
 
+  return null;
+}
+
+export async function installPackages(
+  specs: string[],
+  interpreter: InterpreterInfo,
+  config: RuntimeConfig,
+  options?: { upgrade?: boolean; signal?: AbortSignal; cwd?: string },
+): Promise<PackageOperationResult> {
+  const blocked = checkMutationAllowed(interpreter, config, "install_packages");
+  if (blocked) return blocked;
+
+  const validation = validatePackageSpecs(specs, config.effectiveExecutionMode);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      action: "install_packages",
+      interpreter: interpreter.executable,
+      isVenv: interpreter.isVenv,
+      rejectedSpecs: validation.rejected,
+      error:
+        validation.rejected.length > 0
+          ? `Rejected invalid/unsafe package specifier(s): ${validation.rejected.map((r) => `${r.spec} (${r.reason})`).join("; ")}`
+          : "No package specifiers provided.",
+    };
+  }
+
+  const useUv = await isUvAvailable();
+  const cmd = useUv ? "uv" : interpreter.executable;
+  const args = useUv
+    ? ["pip", "install", "--python", interpreter.executable, ...(options?.upgrade ? ["--upgrade"] : []), ...validation.normalized]
+    : ["-m", "pip", "install", "--disable-pip-version-check", ...(options?.upgrade ? ["--upgrade"] : []), ...validation.normalized];
+
+  const res = await runBoundedProcess({
+    command: cmd,
+    args,
+    cwd: options?.cwd,
+    timeoutMs: Math.min(config.maxTimeoutSeconds, 180) * 1000,
+    signal: options?.signal,
+    inlineOutputMaxBytes: config.inlineOutputMaxBytes,
+  });
+
+  const combined = `${res.stdout}${res.stderr ? `\n${res.stderr}` : ""}`.trim();
   return {
-    pythonExecutableUsed: pythonCommand.pythonExecutableUsed,
-    packages,
-    stdout: result.stdout,
-    stderr: result.stderr,
-    exitCode: result.exitCode,
-    timedOut: result.timedOut,
-    success: !result.timedOut && result.exitCode === 0,
+    ok: res.exitCode === 0 && !res.timedOut && !res.aborted,
+    action: "install_packages",
+    backend: useUv ? "uv" : "pip",
+    interpreter: interpreter.executable,
+    isVenv: interpreter.isVenv,
+    packages: validation.normalized,
+    output: combined,
+    error: res.exitCode === 0 ? undefined : res.spawnError ?? (res.timedOut ? "Package install timed out." : `Exit code ${res.exitCode}`),
   };
 }
 
-export async function uninstallPythonPackages(
-  request: PythonPackageUninstallRequest,
-): Promise<PythonPackageUninstallResult> {
-  const packages = validateUninstallRequest(request.packages, request.timeoutSeconds);
-  const pythonCommand = await resolvePythonCommand();
+export async function uninstallPackages(
+  specs: string[],
+  interpreter: InterpreterInfo,
+  config: RuntimeConfig,
+  options?: { signal?: AbortSignal; cwd?: string },
+): Promise<PackageOperationResult> {
+  const blocked = checkMutationAllowed(interpreter, config, "uninstall_packages");
+  if (blocked) return blocked;
 
-  // pip uninstall is forced to non-interactive mode because LM Studio tools cannot answer prompts.
-  const args = ["-m", "pip", "uninstall", "-y", ...packages];
-  const result = await runResolvedPythonCommand(pythonCommand, args, request.timeoutSeconds);
+  const validation = validatePackageSpecs(specs, config.effectiveExecutionMode);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      action: "uninstall_packages",
+      interpreter: interpreter.executable,
+      isVenv: interpreter.isVenv,
+      rejectedSpecs: validation.rejected,
+      error:
+        validation.rejected.length > 0
+          ? `Rejected invalid/unsafe package specifier(s): ${validation.rejected.map((r) => `${r.spec} (${r.reason})`).join("; ")}`
+          : "No package specifiers provided.",
+    };
+  }
 
+  const useUv = await isUvAvailable();
+  const cmd = useUv ? "uv" : interpreter.executable;
+  const args = useUv
+    ? ["pip", "uninstall", "--python", interpreter.executable, ...validation.normalized]
+    : ["-m", "pip", "uninstall", "-y", "--disable-pip-version-check", ...validation.normalized];
+
+  const res = await runBoundedProcess({
+    command: cmd,
+    args,
+    cwd: options?.cwd,
+    timeoutMs: Math.min(config.maxTimeoutSeconds, 120) * 1000,
+    signal: options?.signal,
+    inlineOutputMaxBytes: config.inlineOutputMaxBytes,
+  });
+
+  const combined = `${res.stdout}${res.stderr ? `\n${res.stderr}` : ""}`.trim();
   return {
-    pythonExecutableUsed: pythonCommand.pythonExecutableUsed,
-    packages,
-    stdout: result.stdout,
-    stderr: result.stderr,
-    exitCode: result.exitCode,
-    timedOut: result.timedOut,
-    success: !result.timedOut && result.exitCode === 0,
+    ok: res.exitCode === 0 && !res.timedOut && !res.aborted,
+    action: "uninstall_packages",
+    backend: useUv ? "uv" : "pip",
+    interpreter: interpreter.executable,
+    isVenv: interpreter.isVenv,
+    packages: validation.normalized,
+    output: combined,
+    error: res.exitCode === 0 ? undefined : res.spawnError ?? (res.timedOut ? "Package uninstall timed out." : `Exit code ${res.exitCode}`),
   };
 }
 
-export function validatePackageSpec(spec: string): void {
-  validatePackageSpecForPattern(spec, DISALLOWED_PACKAGE_SPEC_CHARACTERS);
-}
+export async function listPackages(
+  interpreter: InterpreterInfo,
+  config: RuntimeConfig,
+  options?: { signal?: AbortSignal; cwd?: string },
+): Promise<PackageOperationResult> {
+  const useUv = await isUvAvailable();
+  const cmd = useUv ? "uv" : interpreter.executable;
+  const args = useUv
+    ? ["pip", "list", "--python", interpreter.executable, "--format=json"]
+    : ["-m", "pip", "list", "--format=json", "--disable-pip-version-check"];
 
-export function validateUninstallPackageSpec(spec: string): void {
-  validatePackageSpecForPattern(spec, DISALLOWED_UNINSTALL_PACKAGE_SPEC_CHARACTERS);
-}
-
-function validatePackageSpecForPattern(spec: string, disallowedPattern: RegExp): void {
-  const trimmedSpec = spec.trim();
-
-  if (trimmedSpec.length === 0) {
-    throw new Error("Package specs must not be blank.");
-  }
-
-  if (trimmedSpec.length > MAX_PACKAGE_SPEC_LENGTH) {
-    throw new Error(`Package specs must be ${MAX_PACKAGE_SPEC_LENGTH} characters or fewer.`);
-  }
-
-  if (trimmedSpec.startsWith("-")) {
-    throw new Error("Package specs must not start with `-`.");
-  }
-
-  const disallowedCharacter = trimmedSpec.match(disallowedPattern)?.[0];
-  if (disallowedCharacter !== undefined) {
-    throw new Error(`Package spec contains unsupported character: ${JSON.stringify(disallowedCharacter)}.`);
-  }
-}
-
-function validateInstallRequest(packages: string[], timeoutSeconds: number): string[] {
-  if (packages.length === 0) {
-    throw new Error("At least one package spec is required.");
-  }
-
-  if (packages.length > MAX_PACKAGES) {
-    throw new Error(`No more than ${MAX_PACKAGES} package specs can be installed at once.`);
-  }
-
-  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < MIN_TIMEOUT_SECONDS) {
-    throw new Error(`timeoutSeconds must be at least ${MIN_TIMEOUT_SECONDS} seconds.`);
-  }
-
-  if (timeoutSeconds > MAX_TIMEOUT_SECONDS) {
-    throw new Error(`timeoutSeconds must be ${MAX_TIMEOUT_SECONDS} seconds or fewer.`);
-  }
-
-  return packages.map((spec) => {
-    validatePackageSpec(spec);
-    return spec.trim();
+  const res = await runBoundedProcess({
+    command: cmd,
+    args,
+    cwd: options?.cwd,
+    timeoutMs: 30_000,
+    signal: options?.signal,
+    inlineOutputMaxBytes: config.inlineOutputMaxBytes,
   });
+
+  const combined = `${res.stdout}${res.stderr ? `\n${res.stderr}` : ""}`.trim();
+  return {
+    ok: res.exitCode === 0 && !res.timedOut && !res.aborted,
+    action: "list_packages",
+    backend: useUv ? "uv" : "pip",
+    interpreter: interpreter.executable,
+    isVenv: interpreter.isVenv,
+    output: combined,
+    error: res.exitCode === 0 ? undefined : res.spawnError ?? `Exit code ${res.exitCode}`,
+  };
 }
-
-function validateUninstallRequest(packages: string[], timeoutSeconds: number): string[] {
-  validateTimeout(timeoutSeconds);
-
-  if (packages.length === 0) {
-    throw new Error("At least one package name is required.");
-  }
-
-  if (packages.length > MAX_PACKAGES) {
-    throw new Error(`No more than ${MAX_PACKAGES} package names can be uninstalled at once.`);
-  }
-
-  return packages.map((spec) => {
-    validateUninstallPackageSpec(spec);
-    return spec.trim();
-  });
-}
-
-function validateTimeout(timeoutSeconds: number): void {
-  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < MIN_TIMEOUT_SECONDS) {
-    throw new Error(`timeoutSeconds must be at least ${MIN_TIMEOUT_SECONDS} seconds.`);
-  }
-
-  if (timeoutSeconds > MAX_TIMEOUT_SECONDS) {
-    throw new Error(`timeoutSeconds must be ${MAX_TIMEOUT_SECONDS} seconds or fewer.`);
-  }
-}
-
-export const DEFAULT_INSTALL_TIMEOUT_SECONDS = DEFAULT_TIMEOUT_SECONDS;
-export const MAX_INSTALL_TIMEOUT_SECONDS = MAX_TIMEOUT_SECONDS;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -301,6 +301,90 @@ test("Phase 1.5 #5: switch reports session scope / manual precedence and JobMana
       await jm.dispose();
     }
   } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("Pre-publish polish #1: syntax rollback error is ANSI-free, concise, and hides .tmp path", async () => {
+  const ws = makeWorkspace();
+  const { map, dispose } = await makeToolMap(ws);
+  try {
+    const target = join(ws, "sample.py");
+    writeFileSync(target, "x = 1\n", "utf8");
+
+    const res = await map.python_edit_file.implementation(
+      {
+        filePath: target,
+        mode: "replace",
+        find: "x = 1",
+        replace: "def broken(:\n",
+        validateSyntax: true,
+      },
+      makeCtx(),
+    );
+
+    assert.equal(res.ok, false);
+    assert.equal(res.rolledBack, true);
+    assert.equal(res.syntaxChecked, true);
+    const err = String(res.error ?? "");
+    assert.equal(/\u001b\[[0-9;]*[A-Za-z]/.test(err), false, `Unexpected ANSI sequence in: ${err}`);
+    assert.equal(err.includes(".tmp"), false, `Unexpected .tmp filename leaked in: ${err}`);
+    assert.equal(err.includes("import ast, sys"), false, `Unexpected wrapper script leaked in: ${err}`);
+    assert.match(err, /SyntaxError at sample\.py line \d+:/);
+    assert.equal(readFileSync(target, "utf8"), "x = 1\n");
+  } finally {
+    await dispose();
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("Pre-publish polish #2: python_edit_file(mode='lines') rejects unexpected 'find' without mutating file", async () => {
+  const ws = makeWorkspace();
+  const { map, dispose } = await makeToolMap(ws);
+  try {
+    const target = join(ws, "lines.py");
+    const original = "a = 1\nb = 2\nc = 3\n";
+    writeFileSync(target, original, "utf8");
+
+    const res = await map.python_edit_file.implementation(
+      {
+        filePath: target,
+        mode: "lines",
+        startLine: 2,
+        find: "b = 2",
+        replace: "b = 99",
+      },
+      makeCtx(),
+    );
+
+    assert.equal(res.ok, false);
+    assert.equal(res.mode, "lines");
+    assert.equal(res.rolledBack, false);
+    assert.match(String(res.error ?? ""), /'find' is only valid for mode='replace'/i);
+    assert.equal(readFileSync(target, "utf8"), original);
+  } finally {
+    await dispose();
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("Pre-publish polish #3: python_diagnostics(inspectCode=...) does not duplicate sandboxNotice", async () => {
+  const ws = makeWorkspace();
+  const { map, dispose } = await makeToolMap(ws);
+  try {
+    const res = await map.python_diagnostics.implementation(
+      { inspectCode: "import subprocess\nsubprocess.run(['echo', 'hi'])" },
+      makeCtx(),
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(typeof res.sandboxNotice, "string");
+    assert.ok(res.sandboxNotice.length > 0);
+    assert.ok(res.dryRunInspection && typeof res.dryRunInspection === "object");
+    assert.equal("sandboxNotice" in res.dryRunInspection, false);
+    assert.equal(res.dryRunInspection.action, "block");
+  } finally {
+    await dispose();
     rmSync(ws, { recursive: true, force: true });
   }
 });

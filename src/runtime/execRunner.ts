@@ -30,12 +30,18 @@ export interface ExecRunnerResult {
   spawnError?: string;
 }
 
+export function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
+}
+
 export function buildPythonChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return {
     ...baseEnv,
     PYTHONUTF8: "1",
     PYTHONIOENCODING: "utf-8",
     PYTHONUNBUFFERED: "1",
+    PYTHON_COLORS: "0",
+    NO_COLOR: "1",
   };
 }
 

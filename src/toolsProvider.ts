@@ -493,11 +493,11 @@ export function createToolsProvider(runtimeRef: { current?: PluginRuntime }) {
       // 6. python_edit_file
       tool({
         name: "python_edit_file",
-        description: "Atomically edit a workspace file using mode='replace' (find/replace) or mode='lines' (replace/insert/delete by line range), with .py/.pyi syntax rollback and concise unified diff output.",
+        description: "Atomically edit a workspace file using mode='replace' (find/replace) or mode='lines' (replace/insert/delete by line range), with .py/.pyi syntax rollback and concise unified diff output. Note: 'find' is only valid for mode='replace' and is rejected in mode='lines'.",
         parameters: {
           filePath: z.string().describe("Target file path inside allowed workspace roots."),
           mode: z.enum(["replace", "lines"]).describe("Edit mode: 'replace' or 'lines'."),
-          find: z.string().optional().describe("Text to find (required for mode='replace')."),
+          find: z.string().optional().describe("Text to find (required for mode='replace'; rejected for mode='lines')."),
           replace: z.string().optional().describe("Replacement text (for mode='replace' or mode='lines')."),
           replaceAll: z.boolean().optional().describe("Replace all occurrences (mode='replace')."),
           operation: z.enum(["replace", "insert", "delete"]).optional().describe("Line edit operation (mode='lines', default: replace)."),
@@ -546,23 +546,32 @@ export function createToolsProvider(runtimeRef: { current?: PluginRuntime }) {
                   interpreter,
                   validateSyntax: params.validateSyntax !== false,
                 })
-              : params.startLine === undefined
+              : params.find !== undefined
                 ? {
                     ok: false,
                     filePath: resolved,
                     mode: "lines" as const,
                     syntaxChecked: false,
                     rolledBack: false,
-                    error: "'startLine' is required for mode='lines'.",
+                    error: "'find' is only valid for mode='replace' and cannot be used with mode='lines'. Use mode='replace' for find/replace, or omit 'find' for line-range edits.",
                   }
-                : await editFileByLines(
-                    resolved,
-                    params.operation ?? "replace",
-                    params.startLine,
-                    params.endLine,
-                    params.replace,
-                    { interpreter, validateSyntax: params.validateSyntax !== false },
-                  );
+                : params.startLine === undefined
+                  ? {
+                      ok: false,
+                      filePath: resolved,
+                      mode: "lines" as const,
+                      syntaxChecked: false,
+                      rolledBack: false,
+                      error: "'startLine' is required for mode='lines'.",
+                    }
+                  : await editFileByLines(
+                      resolved,
+                      params.operation ?? "replace",
+                      params.startLine,
+                      params.endLine,
+                      params.replace,
+                      { interpreter, validateSyntax: params.validateSyntax !== false },
+                    );
 
           await audit(config, baseDir, {
             tool: "python_edit_file",
@@ -836,7 +845,8 @@ export function createToolsProvider(runtimeRef: { current?: PluginRuntime }) {
             astSelfCheck = { ok: selfAst.ok, error: selfAst.error };
             if (params.inspectCode !== undefined) {
               const insp = await inspectPythonAst(activeInterpreter.executable, params.inspectCode);
-              dryRunInspection = evaluateAstPolicy(insp, config);
+              const { sandboxNotice: _omitted, ...dryRunWithoutNotice } = evaluateAstPolicy(insp, config);
+              dryRunInspection = dryRunWithoutNotice;
             }
           }
 

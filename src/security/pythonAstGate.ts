@@ -269,6 +269,8 @@ export function inspectPythonAst(
         ...process.env,
         PYTHONUTF8: "1",
         PYTHONIOENCODING: "utf-8",
+        PYTHON_COLORS: "0",
+        NO_COLOR: "1",
       },
     });
 

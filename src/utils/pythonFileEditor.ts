@@ -1,7 +1,7 @@
 import { randomBytes } from "crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "fs/promises";
 import { basename, dirname, join } from "path";
-import { runQuickProbe } from "../runtime/execRunner";
+import { runQuickProbe, stripAnsi } from "../runtime/execRunner";
 import { isPythonSyntaxFile } from "../security/safePaths";
 
 export interface SyntaxCheckResult {
@@ -9,27 +9,41 @@ export interface SyntaxCheckResult {
   error?: string;
 }
 
+const SYNTAX_CHECK_SCRIPT = [
+  "import ast, sys",
+  "path, label = sys.argv[1], sys.argv[2]",
+  "try:",
+  "    with open(path, 'r', encoding='utf-8') as f:",
+  "        src = f.read()",
+  "    ast.parse(src, filename=label)",
+  "except SyntaxError as exc:",
+  "    line = exc.lineno if exc.lineno is not None else '?'",
+  "    sys.stderr.write(f'SyntaxError at {label} line {line}: {exc.msg}')",
+  "    sys.exit(1)",
+  "except Exception as exc:",
+  "    sys.stderr.write(f'{type(exc).__name__} at {label}: {exc}')",
+  "    sys.exit(1)",
+].join("\n");
+
 export async function validatePythonSyntaxFile(
   interpreter: string,
   filePath: string,
+  logicalFileName?: string,
 ): Promise<SyntaxCheckResult> {
+  const label = logicalFileName ? basename(logicalFileName) : basename(filePath);
   const res = await runQuickProbe(
     interpreter,
-    [
-      "-I",
-      "-S",
-      "-c",
-      "import ast, sys; src = open(sys.argv[1], 'r', encoding='utf-8').read(); ast.parse(src, filename=sys.argv[1])",
-      filePath,
-    ],
+    ["-I", "-S", "-c", SYNTAX_CHECK_SCRIPT, filePath, label],
     5000,
   );
   if (res.exitCode === 0) {
     return { ok: true };
   }
+  const rawErr = stripAnsi(res.stderr || res.stdout || res.error || "Python syntax validation failed.").trim();
+  const cleanErr = rawErr.split(filePath).join(label).split(basename(filePath)).join(label);
   return {
     ok: false,
-    error: (res.stderr || res.stdout || res.error || "Python syntax validation failed.").trim(),
+    error: cleanErr,
   };
 }
 
@@ -120,7 +134,7 @@ export async function atomicWriteFile(
     await writeFile(tmpPath, content, "utf8");
 
     if (shouldCheck && options.interpreter) {
-      const check = await validatePythonSyntaxFile(options.interpreter, tmpPath);
+      const check = await validatePythonSyntaxFile(options.interpreter, tmpPath, basename(filePath));
       if (!check.ok) {
         return {
           ok: false,
